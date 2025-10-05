@@ -74,6 +74,11 @@ health_checks() {
   assert_success
   assert_output "null"
 
+  echo "Verify Solr API remains responsive after wipe (no restart needed)" >&3
+  run ddev exec "curl -s --fail -H 'Content-Type: application/json' -X GET 'http://typo3-solr:8983/solr/admin/cores?action=STATUS&wt=json' | jq -r '.responseHeader.status'"
+  assert_success
+  assert_output "0"
+
   echo "Test solr command" >&3
   run ddev solr status
   assert_success

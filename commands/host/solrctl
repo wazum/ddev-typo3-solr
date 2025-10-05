@@ -163,12 +163,9 @@ wipe)
         fi
     fi
 
-    # Delete all files in the
+    # Delete all configsets and solr.xml from the container
     echo "🗑️Delete all configsets and solr.xml configuration"
     docker exec -u 0 -i ddev-"$DDEV_SITENAME"-typo3-solr rm -Rf /var/solr/data/configsets /var/solr/data/solr.xml
-    docker restart ddev-"$DDEV_SITENAME"-typo3-solr 1>/dev/null
-
-    wait_for_solr
     ;;
 
 list)
