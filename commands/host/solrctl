@@ -6,9 +6,95 @@
 
 CMD=$1
 YAML_FILE=".ddev/typo3-solr/config.yaml"
+FORCE_APPLY=false
+STATE_FILE="/var/solr/data/.solrctl_state"
+
+if [ $# -gt 0 ]; then
+    shift
+    for arg in "$@"; do
+        if [ "$arg" = "--force" ]; then
+            FORCE_APPLY=true
+        elif [ "${arg:0:1}" != "-" ] && [ -z "$CUSTOM_YAML_FILE" ]; then
+            CUSTOM_YAML_FILE="$arg"
+        fi
+    done
+
+    if [ -n "$CUSTOM_YAML_FILE" ]; then
+        YAML_FILE="$CUSTOM_YAML_FILE"
+    fi
+fi
 
 wait_for_solr() {
     ddev exec -s typo3-solr wait-for-solr.sh --wait-seconds 1 1>/dev/null
+}
+
+calculate_md5_hash() {
+    if command -v md5sum >/dev/null 2>&1; then
+        md5sum | awk '{print $1}'
+    elif command -v md5 >/dev/null 2>&1; then
+        md5 -q
+    else
+        echo "❌ Error: Neither md5sum nor md5 command found. Please install coreutils." >&2
+        exit 1
+    fi
+}
+
+calculate_checksum() {
+    local path="$1"
+    if [ -f "$path" ]; then
+        calculate_md5_hash < "$path"
+    elif [ -d "$path" ]; then
+        if command -v md5sum >/dev/null 2>&1; then
+            find "$path" -type f -exec md5sum {} \; | sort | calculate_md5_hash
+        elif command -v md5 >/dev/null 2>&1; then
+            find "$path" -type f -exec md5 -r {} \; | sort | calculate_md5_hash
+        fi
+    fi
+}
+
+get_current_checksum_string() {
+    local yaml_file="$1"
+    local config="$2"
+    local typo3lib="$3"
+
+    local yaml_checksum=$(calculate_checksum "$yaml_file")
+    local config_checksum=$(calculate_checksum "$config")
+    local typo3lib_checksum=$(calculate_checksum "$typo3lib")
+
+    local configsets_combined=""
+    local configset_paths=$(cat "$yaml_file" | ddev exec "yq -o=j -I=0 '.configsets.[].path'" | tr -d '"')
+    for path in $configset_paths; do
+        local full_path="$DDEV_APPROOT/$path"
+        if [ -d "$full_path" ]; then
+            configsets_combined+=$(calculate_checksum "$full_path")
+        fi
+    done
+    local configsets_checksum=$(echo "$configsets_combined" | calculate_md5_hash)
+
+    echo "yaml:$yaml_checksum config:$config_checksum typo3lib:$typo3lib_checksum configsets:$configsets_checksum"
+}
+
+configuration_has_changed() {
+    local yaml_file="$1"
+    local config="$2"
+    local typo3lib="$3"
+
+    if ! docker exec -i ddev-"$DDEV_SITENAME"-typo3-solr test -f "$STATE_FILE" 2>/dev/null; then
+        return 0
+    fi
+
+    local current=$(get_current_checksum_string "$yaml_file" "$config" "$typo3lib")
+    local stored=$(docker exec -i ddev-"$DDEV_SITENAME"-typo3-solr cat "$STATE_FILE" 2>/dev/null || echo "")
+
+    [ "$current" != "$stored" ]
+}
+
+save_configuration_state() {
+    local yaml_file="$1"
+    local config="$2"
+    local typo3lib="$3"
+    get_current_checksum_string "$yaml_file" "$config" "$typo3lib" | \
+        docker exec -i ddev-"$DDEV_SITENAME"-typo3-solr tee "$STATE_FILE" >/dev/null
 }
 
 create_core() {
@@ -69,10 +155,6 @@ fi
 
 case $CMD in
 apply)
-    if [ -n "$2" ]; then
-        YAML_FILE="$2"
-    fi
-
     if [ ! -f "$YAML_FILE" ]; then
         echo "Add-on config file $YAML_FILE does not exist."
         exit 1
@@ -94,17 +176,40 @@ apply)
         exit 1
     fi
 
-    # Copy files to the typo3-solr volume
-    docker exec -i ddev-"$DDEV_SITENAME"-typo3-solr mkdir -p /var/solr/data/configsets/
-    echo "🐳 Copy $(basename "$config") to container"
-    docker cp "$config" ddev-"$DDEV_SITENAME"-typo3-solr:/var/solr/data/ 1>/dev/null
+    # Validate all configsets exist before starting copy
+    IFS=$'\n' configsets=($(echo "$YAML" | ddev exec "yq -o=j -I=0 '.configsets.[]'"))
+    for configset in "${configsets[@]}"; do
+        configset_name=$(echo "$configset" | ddev exec "yq '.name // \"\"' -")
+        configset_path="$DDEV_APPROOT/$(echo "$configset" | ddev exec "yq '.path // \"\"' -")"
+        if [ ! -d "$configset_path" ]; then
+            echo "Solr configset '$configset_name' does not exist."
+            exit 1
+        fi
+    done
 
-    echo "🐳 Copy typo3lib to container"
-    docker cp "$typo3lib" ddev-"$DDEV_SITENAME"-typo3-solr:/var/solr/data/ 1>/dev/null
+    if [ "$FORCE_APPLY" = false ] && ! configuration_has_changed "$YAML_FILE" "$config" "$typo3lib"; then
+        echo "ℹ️  Configuration unchanged, skipping file copy and container restart"
+    else
+        docker exec -i ddev-"$DDEV_SITENAME"-typo3-solr mkdir -p /var/solr/data/configsets/
+        echo "🐳 Copy $(basename "$config") to container"
+        docker cp "$config" ddev-"$DDEV_SITENAME"-typo3-solr:/var/solr/data/ 1>/dev/null
 
-    docker exec -i -u root ddev-"$DDEV_SITENAME"-typo3-solr chown -R solr:solr /var/solr/data/
-    docker restart ddev-"$DDEV_SITENAME"-typo3-solr 1>/dev/null
-    wait_for_solr
+        echo "🐳 Copy typo3lib to container"
+        docker cp "$typo3lib" ddev-"$DDEV_SITENAME"-typo3-solr:/var/solr/data/ 1>/dev/null
+
+        for configset in "${configsets[@]}"; do
+            configset_name=$(echo "$configset" | ddev exec "yq '.name // \"\"' -")
+            configset_path="$DDEV_APPROOT/$(echo "$configset" | ddev exec "yq '.path // \"\"' -")"
+            echo "🐳 Copy configset '$configset_name' to container"
+            docker cp "$configset_path/." "ddev-$DDEV_SITENAME-typo3-solr:/var/solr/data/configsets/$configset_name" 1>/dev/null
+        done
+
+        docker exec -i -u root ddev-"$DDEV_SITENAME"-typo3-solr chown -R solr:solr /var/solr/data/
+        docker restart ddev-"$DDEV_SITENAME"-typo3-solr 1>/dev/null
+        wait_for_solr
+
+        save_configuration_state "$YAML_FILE" "$config" "$typo3lib"
+    fi
 
     api_url="http://localhost:${SOLR_PORT:-8983}/solr/admin/cores?action=STATUS"
     response=$(ddev exec -s typo3-solr "curl -s '$api_url'")
@@ -119,18 +224,6 @@ apply)
     IFS=$'\n' configsets=($(echo "$YAML" | ddev exec "yq -o=j -I=0 '.configsets.[]'"))
     for configset in "${configsets[@]}"; do
         configset_name=$(echo "$configset" | ddev exec "yq '.name // \"\"' -")
-        configset_path="$DDEV_APPROOT/$(echo "$configset" | ddev exec "yq '.path // \"\"' -")"
-
-        if [ ! -d "$configset_path" ]; then
-            echo -e "Solr configset '$configset_name' does not exist."
-            exit 1
-        fi
-
-        echo "🐳 Copy configset '$configset_name' to container"
-        docker cp "$configset_path/." "ddev-$DDEV_SITENAME-typo3-solr:/var/solr/data/configsets/$configset_name" 1>/dev/null
-        docker exec -i -u root ddev-"$DDEV_SITENAME"-typo3-solr chown -R solr:solr "/var/solr/data/configsets/$configset_name"
-
-        # Create solr cores if needed
         IFS=$'\n' cores_array=($(echo "$configset" | ddev exec "yq -o=j -I=0 '.cores.[]'"))
         for core in "${cores_array[@]}"; do
             name=$(echo "$core" | ddev exec "yq '.name // \"\"' -")
@@ -163,9 +256,9 @@ wipe)
         fi
     fi
 
-    # Delete all configsets and solr.xml from the container
-    echo "🗑️Delete all configsets and solr.xml configuration"
-    docker exec -u 0 -i ddev-"$DDEV_SITENAME"-typo3-solr rm -Rf /var/solr/data/configsets /var/solr/data/solr.xml
+    # Delete all configsets, solr.xml, and state file from the container
+    echo "🗑️ Delete all configsets and solr.xml configuration"
+    docker exec -u 0 -i ddev-"$DDEV_SITENAME"-typo3-solr rm -Rf /var/solr/data/configsets /var/solr/data/solr.xml "$STATE_FILE"
     ;;
 
 list)

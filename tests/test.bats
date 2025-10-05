@@ -59,6 +59,31 @@ health_checks() {
   assert_output --partial "* core_de"
   assert_output --partial "* core_en"
 
+  echo "Apply same configuration again (should skip restart)" >&3
+  run ddev solrctl apply tests/testdata/config.yaml
+  assert_success
+  assert_output --partial "Configuration unchanged, skipping file copy and container restart"
+
+  echo "Force apply with --force flag (config then flag)" >&3
+  run ddev solrctl apply tests/testdata/config.yaml --force
+  assert_success
+  assert_output --partial "Copy solr.xml to container"
+  refute_output --partial "Configuration unchanged"
+
+  echo "Force apply with --force flag (flag then config)" >&3
+  run ddev solrctl apply --force tests/testdata/config.yaml
+  assert_success
+  assert_output --partial "Copy solr.xml to container"
+  refute_output --partial "Configuration unchanged"
+
+  echo "Verify file rename triggers re-apply" >&3
+  run bash -c "cd tests/testdata/configset/conf && mv elevate.xml elevate_renamed.xml"
+  run ddev solrctl apply tests/testdata/config.yaml
+  assert_success
+  assert_output --partial "Copy configset"
+  refute_output --partial "Configuration unchanged"
+  run bash -c "cd tests/testdata/configset/conf && mv elevate_renamed.xml elevate.xml"
+
   echo "Delete/wipe configuration" >&3
   run ddev solrctl wipe
   assert_success
@@ -78,6 +103,24 @@ health_checks() {
   run ddev exec "curl -s --fail -H 'Content-Type: application/json' -X GET 'http://typo3-solr:8983/solr/admin/cores?action=STATUS&wt=json' | jq -r '.responseHeader.status'"
   assert_success
   assert_output "0"
+
+  echo "Verify apply after wipe recreates everything" >&3
+  run ddev solrctl apply tests/testdata/config.yaml
+  assert_success
+  assert_output --partial "Copy solr.xml to container"
+  assert_output --partial "Copy configset"
+  refute_output --partial "Configuration unchanged"
+
+  echo "Verify cores were recreated after wipe+apply" >&3
+  run ddev solrctl list
+  assert_success
+  assert_output --partial "Found 2 cores"
+  assert_output --partial "* core_de"
+  assert_output --partial "* core_en"
+
+  echo "Final wipe for cleanup" >&3
+  run ddev solrctl wipe
+  assert_success
 
   echo "Test solr command" >&3
   run ddev solr status
