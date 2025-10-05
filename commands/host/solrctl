@@ -7,6 +7,7 @@
 CMD=$1
 YAML_FILE=".ddev/typo3-solr/config.yaml"
 FORCE_APPLY=false
+SKIP_CORE_CHECK=false
 STATE_FILE="/var/solr/data/.solrctl_state"
 
 if [ $# -gt 0 ]; then
@@ -14,6 +15,8 @@ if [ $# -gt 0 ]; then
     for arg in "$@"; do
         if [ "$arg" = "--force" ]; then
             FORCE_APPLY=true
+        elif [ "$arg" = "--skip-core-check" ]; then
+            SKIP_CORE_CHECK=true
         elif [ "${arg:0:1}" != "-" ] && [ -z "$CUSTOM_YAML_FILE" ]; then
             CUSTOM_YAML_FILE="$arg"
         fi
@@ -160,8 +163,6 @@ apply)
         exit 1
     fi
 
-    echo "Apply config $YAML_FILE"
-
     YAML=$(cat "$YAML_FILE")
     config="$DDEV_APPROOT/$(echo "$YAML" | ddev exec "yq eval '.config'")"
 
@@ -190,6 +191,7 @@ apply)
     if [ "$FORCE_APPLY" = false ] && ! configuration_has_changed "$YAML_FILE" "$config" "$typo3lib"; then
         echo "ℹ️  Configuration unchanged, skipping file copy and container restart"
     else
+        echo "Applying config $YAML_FILE"
         docker exec -i ddev-"$DDEV_SITENAME"-typo3-solr mkdir -p /var/solr/data/configsets/
         echo "🐳 Copy $(basename "$config") to container"
         docker cp "$config" ddev-"$DDEV_SITENAME"-typo3-solr:/var/solr/data/ 1>/dev/null
@@ -211,31 +213,35 @@ apply)
         save_configuration_state "$YAML_FILE" "$config" "$typo3lib"
     fi
 
-    api_url="http://localhost:${SOLR_PORT:-8983}/solr/admin/cores?action=STATUS"
-    response=$(ddev exec -s typo3-solr "curl -s '$api_url'")
-    response_code=$?
-    existing_cores=$(echo "$response" | ddev exec "yq -r '.status | keys | .[]'")
+    if [ "$SKIP_CORE_CHECK" = false ]; then
+        api_url="http://localhost:${SOLR_PORT:-8983}/solr/admin/cores?action=STATUS"
+        response=$(ddev exec -s typo3-solr "curl -s '$api_url'")
+        response_code=$?
+        existing_cores=$(echo "$response" | ddev exec "yq -r '.status | keys | .[]'")
 
-    if [ "$response_code" -gt 0 ]; then
-        echo "❌ Failed to call solr API on $api_url"
-        exit 1
-    fi
+        if [ "$response_code" -gt 0 ]; then
+            echo "❌ Failed to call solr API on $api_url"
+            exit 1
+        fi
 
-    IFS=$'\n' configsets=($(echo "$YAML" | ddev exec "yq -o=j -I=0 '.configsets.[]'"))
-    for configset in "${configsets[@]}"; do
-        configset_name=$(echo "$configset" | ddev exec "yq '.name // \"\"' -")
-        IFS=$'\n' cores_array=($(echo "$configset" | ddev exec "yq -o=j -I=0 '.cores.[]'"))
-        for core in "${cores_array[@]}"; do
-            name=$(echo "$core" | ddev exec "yq '.name // \"\"' -")
-            schema=$(echo "$core" | ddev exec "yq '.schema // \"\"' -")
+        IFS=$'\n' configsets=($(echo "$YAML" | ddev exec "yq -o=j -I=0 '.configsets.[]'"))
+        for configset in "${configsets[@]}"; do
+            configset_name=$(echo "$configset" | ddev exec "yq '.name // \"\"' -")
+            IFS=$'\n' cores_array=($(echo "$configset" | ddev exec "yq -o=j -I=0 '.cores.[]'"))
+            for core in "${cores_array[@]}"; do
+                name=$(echo "$core" | ddev exec "yq '.name // \"\"' -")
+                schema=$(echo "$core" | ddev exec "yq '.schema // \"\"' -")
 
-            if [[ "${existing_cores[*]}" =~ (^|[[:space:]])"$name"($|[[:space:]]) ]]; then
-              echo "ℹ️ Core with name '$name' already exists."
-            else
-              create_core "$name" "$configset_name" "$schema"
-            fi
+                if [[ "${existing_cores[*]}" =~ (^|[[:space:]])"$name"($|[[:space:]]) ]]; then
+                  echo "ℹ️ Core with name '$name' already exists."
+                else
+                  create_core "$name" "$configset_name" "$schema"
+                fi
+            done
         done
-    done
+    else
+        echo "ℹ️  Skipping core reconciliation (--skip-core-check)"
+    fi
     ;;
 
 wipe)
@@ -279,7 +285,14 @@ list)
     echo -e "\033[1mApply\033[0m"
     echo "—————"
     echo "Create solr cores and configsets defined in .ddev/typo3-solr/config.yaml"
-    echo "👉 ddev solrctl apply [config path] - relative to docroot, optional"
+    echo "👉 ddev solrctl apply [config path] [--force] [--skip-core-check]"
+    echo ""
+    echo "Arguments:"
+    echo "  config path  Optional path to config file (relative to docroot)"
+    echo ""
+    echo "Flags:"
+    echo "  --force            Force reapply even if configuration unchanged"
+    echo "  --skip-core-check  Skip core reconciliation for faster execution"
     echo ""
     echo -e "\033[1mWipe\033[0m"
     echo "—————"

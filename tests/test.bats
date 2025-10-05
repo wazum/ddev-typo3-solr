@@ -50,7 +50,7 @@ health_checks() {
   echo "Apply configuration defined in tests/testdata/config.yaml" >&3
   run ddev solrctl apply tests/testdata/config.yaml
   assert_success
-  assert_output --partial "Apply config tests/testdata/config.yaml"
+  assert_output --partial "Applying config tests/testdata/config.yaml"
 
   echo "See expected cores" >&3
   run ddev solrctl list
@@ -75,6 +75,12 @@ health_checks() {
   assert_success
   assert_output --partial "Copy solr.xml to container"
   refute_output --partial "Configuration unchanged"
+
+  echo "Apply with --skip-core-check flag" >&3
+  run ddev solrctl apply tests/testdata/config.yaml --skip-core-check
+  assert_success
+  assert_output --partial "Skipping core reconciliation (--skip-core-check)"
+  refute_output --partial "Core with name"
 
   echo "Verify file rename triggers re-apply" >&3
   run bash -c "cd tests/testdata/configset/conf && mv elevate.xml elevate_renamed.xml"
